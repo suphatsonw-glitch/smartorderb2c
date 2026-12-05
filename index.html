@@ -2067,6 +2067,89 @@ var __Html5QrcodeLibrary__;(()=>{var t={449:function(t,e,r){!function(t){"use st
     return { list: list, exact: list.length === 1 ? list : [] }
   }
   /* ---------- สรุปของในร้าน = นับสต๊อกล่าสุด + รับเข้า (หลังเวลาส่งผลนับ) ---------- */
+  /* ---------- 💡 แนะนำยอดสั่ง ----------
+     ขาย/วัน = (DO − CN) ย้อนหลัง N วัน ÷ N  (แปลงหน่วย SAP เป็นแพ็คตามฐานสินค้า)
+     คงเหลือ = ผลนับล่าสุด (หรือยอด SAP ของแช่แข็ง/ของแห้ง) + รับเข้าหลังนับ − ขายหลังวันนับ
+     แนะนำ  = ขาย/วัน × (วันรอของ + วันที่ต้องพอขาย) × (1 + เผื่อ%) − คงเหลือ − ที่สั่งไปแล้ววันนี้  (ปัดขึ้น)
+     ของเสียเกิน 20% ของที่ขาย → ไม่บวกเผื่อ และขึ้นเตือนให้สั่งพอดี */
+  async function openSuggest() {
+    if (!SYNC_URL) { toast('ยังไม่ได้ตั้งค่า SYNC_URL', 'err'); return }
+    toast('กำลังดึงยอดขาย SAP ผลนับสต๊อก และของเสีย…', 'ok', 9000)
+    let sum, mv, ret
+    const from30 = todayKey(new Date(Date.now() - 30 * 86400000))
+    try {
+      ;[sum, mv, ret] = await Promise.all([sapApi('storeSummary'), sapApi('getSapMoves', { from: from30 }), sapApi('getEntriesRange', { app: 'return', from: from30 }).catch(() => ({ items: [] }))])
+    } catch (e) { toast('ดึงข้อมูลไม่สำเร็จ: ' + (navigator.onLine === false ? 'ไม่มีอินเทอร์เน็ต' : e.message), 'err', 4500); return }
+    const DO = (mv.rows || []).filter((r) => r.type === 'DO' || r.type === 'CN')
+    if (!DO.length) { toast('ยังไม่มียอดขาย (DO) ใน 30 วันล่าสุด — วางข้อมูล SAP ในแอปรับเข้าสินค้าก่อน', 'err', 6000); return }
+    const r3 = (x) => Math.round(x * 1000) / 1000
+    const S = Object.assign({ win: 14, lead: 1, cover: 2, safe: 10 }, lsGet('ord_suggest', {}) || {})
+    const SAPSET = new Set((CFG.STORE_SAP_CODES || []).map((c) => String(c).toUpperCase()))
+    // คงเหลือ ณ วันนับ + รับเข้าหลังนับ
+    const HAVE = {}, FROM = {}
+    if (sum.count) sum.count.rows.forEach((r) => { if (!SAPSET.has(r.sku) && r.counted != null) { HAVE[r.sku] = r.counted; FROM[r.sku] = sum.count.date } })
+    ;(sum.received || []).forEach((r) => { if (!SAPSET.has(r.code) && HAVE[r.code] != null) HAVE[r.code] += r.qty })
+    if (sum.sap) {
+      sum.sap.items.forEach((r) => { if (SAPSET.has(r.sku)) { HAVE[r.sku] = r.qty; FROM[r.sku] = sum.sap.date } })
+      ;(sum.receivedSap || []).forEach((r) => { if (SAPSET.has(r.code) && HAVE[r.code] != null) HAVE[r.code] += r.qty })
+    }
+    const WASTE = {}
+    ;(ret.items || []).forEach((x) => { if (!/สินค้าผิด|ส่งเกิน/.test(String(x.note || ''))) WASTE[x.code] = (WASTE[x.code] || 0) + (Number(x.qty) || 0) })
+    const ORD = {}
+    entries.forEach((e) => { if (e.branchId === SESSION.branchId && e.date === todayKey()) ORD[e.code] = (ORD[e.code] || 0) + e.qty })
+    const calc = () => {
+      const winFrom = todayKey(new Date(Date.now() - S.win * 86400000)), sold = {}, sold30 = {}, after = {}, bad = new Set()
+      DO.forEach((r) => {
+        const t = toPacks(r.code, r.uom, r.type === 'DO' ? (r.qout || r.qin) : -(r.qin || r.qout))
+        if (t.p == null) { bad.add(r.code); return }
+        sold30[r.code] = (sold30[r.code] || 0) + t.p
+        if (r.date >= winFrom) sold[r.code] = (sold[r.code] || 0) + t.p
+        if (FROM[r.code] && r.date > FROM[r.code]) after[r.code] = (after[r.code] || 0) + t.p
+      })
+      return Object.keys(sold).filter((c) => sold[c] > 0).map((c) => {
+        const pd = products[c] || [], perDay = sold[c] / S.win, w = WASTE[c] || 0, wp = w > 0 ? w / (Math.max(0, sold30[c] || 0) + w) : 0
+        const have = HAVE[c] == null ? null : Math.max(0, HAVE[c] - (after[c] || 0))
+        const need = perDay * (S.lead + S.cover) * (1 + (wp >= 0.2 ? 0 : S.safe / 100))
+        const sug = Math.max(0, Math.ceil(need - (have || 0) - (ORD[c] || 0) - 1e-9))
+        return { code: c, name: pd[0] || c, pack: pd[1] || '', perDay: perDay, have: have, wp: wp, ord: ORD[c] || 0, sug: sug }
+      }).sort((a, b) => b.sug - a.sug || b.perDay - a.perDay)
+    }
+    let rows = calc()
+    const pick = {}
+    const num = (n) => fmtNum(Math.round(n * 10) / 10)
+    const rowHtml = (x, i) => '<label class="sg-row' + (x.sug ? '' : ' sg-zero') + '"><input type="checkbox" data-sg="' + i + '"' + (x.sug > 0 ? ' checked' : '') + '><span class="sg-n"><b>' + esc(x.name) + '</b><small>' + esc(x.code) + (x.pack ? ' · ' + esc(x.pack) : '') + '</small>' +
+      '<small>ขาย ' + num(x.perDay) + '/วัน · เหลือ ' + (x.have == null ? '<i>ไม่มีผลนับ</i>' : num(x.have)) + (x.ord ? ' · สั่งไปแล้ว ' + num(x.ord) : '') + (x.wp >= 0.2 ? ' · <b class="sg-w">⚠️ เสีย ' + Math.round(x.wp * 100) + '% สั่งพอดี</b>' : x.wp > 0 ? ' · เสีย ' + Math.round(x.wp * 100) + '%' : '') + '</small></span>' +
+      '<input class="sg-q" type="number" inputmode="decimal" min="0" step="1" data-sq="' + i + '" value="' + x.sug + '"></label>'
+    const sh = openModal('<div class="m-title">💡 แนะนำยอดสั่ง</div>' +
+      '<style>.sg-set{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin:4px 0 10px}.sg-set label{font-size:12px;color:var(--muted);white-space:nowrap}.sg-set input{width:100%;font:inherit;padding:6px;border:1.5px solid var(--line,#cfe3d6);border-radius:8px}' +
+      '.sg-list{max-height:52vh;overflow:auto;border-top:1px solid var(--line,#e3efe7)}.sg-row{display:grid;grid-template-columns:auto 1fr 74px;gap:8px;align-items:center;padding:8px 2px;border-bottom:1px solid var(--line,#e3efe7)}.sg-row input[type=checkbox]{width:20px;height:20px}' +
+      '.sg-n small{display:block;color:var(--muted);font-size:12px}.sg-q{width:74px;font:700 16px inherit;padding:6px;text-align:right;border:1.5px solid var(--green-m,#1a8a4b);border-radius:8px}.sg-zero{opacity:.55}.sg-w{color:#c0392b}.sg-info{font-size:12px;color:var(--muted);margin:0 0 8px}</style>' +
+      '<div class="sg-set"><label>ขายย้อนหลัง (วัน)<input type="number" min="3" max="30" data-s="win" value="' + S.win + '"></label><label>ของมาใน (วัน)<input type="number" min="0" max="14" data-s="lead" value="' + S.lead + '"></label><label>พอขาย (วัน)<input type="number" min="1" max="14" data-s="cover" value="' + S.cover + '"></label><label>เผื่อ (%)<input type="number" min="0" max="100" data-s="safe" value="' + S.safe + '"></label></div>' +
+      '<p class="sg-info" id="sg-info"></p><div class="sg-list" id="sg-list"></div>' +
+      '<div class="m-actions"><button type="button" class="btn btn-ghost" data-x="no">ปิด</button><button type="button" class="btn btn-primary" data-x="ok">➕ เพิ่มลงใบสั่ง</button></div>')
+    const draw = () => {
+      const cnt = sum.count ? 'ผลนับ ' + sum.count.date : 'ยังไม่มีผลนับ'
+      $('#sg-info', sh).innerHTML = 'สูตร: ขาย/วัน × ' + (S.lead + S.cover) + ' วัน' + (S.safe ? ' + เผื่อ ' + S.safe + '%' : '') + ' − ของเหลือ − ที่สั่งไปแล้ววันนี้ · ' + esc(cnt) + ' · ' + rows.filter((x) => x.sug > 0).length + ' รายการควรสั่ง จากที่ขายได้ ' + rows.length + ' รายการ'
+      $('#sg-list', sh).innerHTML = rows.map(rowHtml).join('') || '<p class="sg-info">ไม่มีสินค้าที่ขายได้ในช่วงนี้</p>'
+    }
+    draw()
+    sh.querySelectorAll('[data-s]').forEach((el) => { el.onchange = () => { const v = Number(el.value); if (v >= 0) { S[el.dataset.s] = el.dataset.s === 'win' ? Math.min(30, Math.max(3, Math.round(v))) : v; lsSet('ord_suggest', S); rows = calc(); draw() } } })
+    $('#sg-list', sh).addEventListener('input', (e) => { const q = e.target.closest('[data-sq]'); if (q) { const cb = sh.querySelector('[data-sg="' + q.dataset.sq + '"]'); if (cb) cb.checked = Number(q.value) > 0 } })
+    $('[data-x=no]', sh).onclick = closeModal
+    $('[data-x=ok]', sh).onclick = () => {
+      const now = new Date(); let n = 0
+      sh.querySelectorAll('[data-sg]').forEach((cb) => {
+        if (!cb.checked) return
+        const x = rows[Number(cb.dataset.sg)], q = Number(sh.querySelector('[data-sq="' + cb.dataset.sg + '"]').value)
+        if (!x || !(q > 0)) return
+        const ne = { id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6) + n, ts: now.getTime() + n, date: todayKey(now), time: timeKey(now), branchId: SESSION.branchId, branch: branchById(SESSION.branchId).name, user: SESSION.user, code: x.code, name: x.name, pack: x.pack, qty: r3(q), note: '💡 แนะนำอัตโนมัติ' }
+        entries.push(ne); touchEntry(ne); n++
+      })
+      if (!n) { toast('ยังไม่ได้เลือกรายการ', 'err'); return }
+      saveEntries(); selDate = defSel(); closeModal(); render()
+      toast('เพิ่มลงใบสั่งแล้ว ' + n + ' รายการ — ตรวจ/แก้จำนวนได้ในรายการ', 'ok', 4000)
+    }
+  }
   async function openStoreSummary() {
     if (!SYNC_URL) { toast('ยังไม่ได้ตั้งค่า SYNC_URL', 'err'); return }
     toast('กำลังดึงผลนับสต๊อก ยอด SAP และทะเบียนวันหมดอายุ…', 'ok', 8000)
@@ -2352,6 +2435,7 @@ var __Html5QrcodeLibrary__;(()=>{var t={449:function(t,e,r){!function(t){"use st
       '<div class="stack">' +
       '<button type="button" class="act primary" data-act="scan"><span class="ic">📷</span><span class="tx"><b>สแกน QR สินค้า</b><small>เล็งที่ QR แล้วใส่จำนวน' + esc(CFG.SHEET) + '</small></span><span class="chev">›</span></button>' +
       '<button type="button" class="act" data-act="code"><span class="ic">🔢</span><span class="tx"><b>กรอกรหัสเอง</b><small>พิมพ์แค่ตัวเลขบางส่วน แล้วเลือกรหัสจากรายการ</small></span><span class="chev">›</span></button>' +
+      (CFG.MODE === 'order' ? '<button type="button" class="act" data-act="suggest"><span class="ic">💡</span><span class="tx"><b>แนะนำยอดสั่ง</b><small>คำนวณจากยอดขาย (DO) + ของคงเหลือ + ของเสีย แล้วกดเพิ่มลงใบสั่งได้เลย</small></span><span class="chev">›</span></button>' : '') +
       (CFG.MODE === 'receive' ? '<button type="button" class="act" data-act="store-sum"><span class="ic">📦</span><span class="tx"><b>สรุปของในร้าน</b><small>นับสต๊อก + ยอด SAP แช่แข็ง/ของแห้ง + รับเข้า · ⚠️ ของใกล้หมดอายุ</small></span><span class="chev">›</span></button>' : '') +
       '</div>' +
       (RET && selDate === 'pending' ? '<div class="ret-note">รายการจะอยู่ในรอบนี้จนกว่าจะกด <b>📤 ส่งคืนคลัง</b> · ระหว่างรอ แอปนับสต๊อกจะใส่เหตุผล "รอตีคืนคลัง" ให้อัตโนมัติ</div>' : '') +
@@ -3071,6 +3155,7 @@ var __Html5QrcodeLibrary__;(()=>{var t={449:function(t,e,r){!function(t){"use st
     else if (act === 'print') printEntries()
     else if (act === 'sap') openSapModal()
     else if (act === 'store-sum') openStoreSummary()
+    else if (act === 'suggest') openSuggest()
     else if (act === 'move') {
       const e = entries.find((x) => x.id === id)
       if (e) confirmBox('↩️ ส่งไปแอปตีคืน', 'ส่ง ' + (e.name || e.code) + ' × ' + fmtNum(e.qty) + ' ไปบันทึกในแอปตีคืน (เหตุผล: คุณภาพไม่ได้มาตรฐาน)? รายการรับเข้ายังอยู่ แต่จะมีเครื่องหมายว่าส่งแล้ว', 'ส่งไปตีคืน', () => { moveToReturn(e) })
